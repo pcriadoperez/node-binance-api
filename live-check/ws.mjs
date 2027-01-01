@@ -1,0 +1,24 @@
+import { demo, make, attempt, sleep, show, dir } from './common.mjs';
+console.log('=== ' + process.argv[3] + ' (' + dir + ')');
+const watch = ws => { const c = { pings: 0, pongs: 0, msgs: 0, closed: false }; const p = ws.ping.bind(ws); ws.ping = (...a) => { c.pings++; return p(...a); }; ws.on('pong', () => c.pongs++); ws.on('message', () => c.msgs++); ws.on('close', () => c.closed = true); return c; };
+const F = { spot: (b, s, r) => new Promise(ok => { const ws = b.subscribe(s, () => {}, r, () => ok(ws)); }), futures: (b, s, r) => new Promise(ok => { const ws = b.futuresSubscribeSingle(s, () => {}, { reconnect: r, openCallback: () => ok(ws) }); }), delivery: (b, s, r) => new Promise(ok => { const ws = b.deliverySubscribeSingle(s, () => {}, { reconnect: r, openCallback: () => ok(ws) }); }) };
+const STREAM = { spot: 'btcusdt@bookTicker', futures: 'btcusdt@bookTicker', delivery: 'btcusd_perp@bookTicker' };
+const TERM = { spot: 'terminate', futures: 'futuresTerminate', delivery: 'deliveryTerminate' };
+const open = (k, b, r) => Promise.race([F[k](b, STREAM[k], r), sleep(15000).then(() => { throw new Error('no connection in 15s'); })]);
+const jobs = [];
+for (const k of Object.keys(F)) {
+    jobs.push((async () => { const b = make(); const ws = await open(k, b); const c = watch(ws); await sleep(3000); const url = ws.url; const r = await attempt(async () => b[TERM[k]](url)); await sleep(2000); return [k + ' terminate', r.ok ? 'no error' : r.e, { msgs: c.msgs, closed: c.closed }, url.split('?')[0]]; })());
+    jobs.push((async () => { const b = make(); const c = watch(await open(k, b)); await sleep(95000); return [k + ' alive for 95s', c]; })());
+    jobs.push((async () => { const b = make(); let re = 0; const ws = await open(k, b, () => { re++; }); const c = watch(ws); ws._socket.pause(); const t = Date.now(); while (!c.closed && Date.now() - t < 95000) await sleep(200); return [k + ' connection goes silent', c.closed ? 'dropped after ' + Math.round((Date.now() - t) / 1000) + 's' : 'NOT detected in 95s', 'reconnects=' + re]; })());
+    jobs.push((async () => { const b = make(); const one = await open(k, b); const two = await open(k, b); const c = watch(two); one.terminate(); await sleep(1500); await attempt(async () => b[TERM[k]](two.url)); await sleep(1500); return [k + ' two sockets, older closed', c.closed ? 'newer one can be terminated' : 'newer one is out of control']; })());
+}
+jobs.push((async () => { const b = make(); const s = await open('spot', b); const f = await open('futures', b); const c = watch(f); s.terminate(); await sleep(70000); return ['spot closed, futures still pinged?', c]; })());
+jobs.push((async () => { const b = make(); const s = await open('spot', b); const d = await open('delivery', b); const c = watch(d); s.terminate(); await sleep(70000); return ['spot closed, COIN-M still pinged?', c]; })());
+jobs.push((async () => { const b = make(); const one = await new Promise(ok => { const ws = b.deliverySubscribe(['btcusd_perp@bookTicker', 'ethusd_perp@bookTicker'], () => {}, { openCallback: () => ok(ws) }); }); const c = watch(one); await sleep(3000); const r = await attempt(async () => b.deliveryTerminate(one.url)); await sleep(1500); return ['COIN-M combined stream terminate', r.ok ? 'no error' : r.e, { msgs: c.msgs, closed: c.closed }]; })());
+jobs.push((async () => { const b = demo(); const events = []; let url; b.websockets.userDeliveryData(() => {}, e => events.push('account'), e => events.push('order:' + (e.order?.orderStatus || e.eventType)), u => { url = u; }); await sleep(5000); const d = await b.deliveryPositionSideDual(); const ps = String(d.dualSidePosition) === 'true' ? 'LONG' : 'BOTH'; await b.deliveryMarketBuy('BTCUSD_PERP', 1, { positionSide: ps }); await b.deliveryMarketSell('BTCUSD_PERP', 1, { positionSide: ps }); await sleep(4000); const key = Object.keys(b.deliverySubscriptions)[0]; const reg = b.deliverySubscriptions[key]; const r = await attempt(async () => b.deliveryTerminate(key)); await sleep(1500); return ['COIN-M demo user data', 'events=' + events.length, [...new Set(events)], 'terminate: ' + (r.ok ? 'no error' : r.e), 'still registered=' + Object.keys(b.deliverySubscriptions).length]; })());
+const wrap = jobs.map(j => j.catch(e => ['ERROR', String(e.message || e).slice(0, 150)]));
+for (const r of await Promise.all(wrap)) show(...r);
+const us = make({ domain: 'us' });
+for (const s of ['btcusdt@bookTicker', '!miniTicker@arr']) { let n = 0; const ws = us.subscribe(s, () => n++); await sleep(6000); show('domain us stream', ws.url, 'messages=' + n); ws.reconnect = false; ws.terminate(); }
+{ const r = await Promise.race([attempt(() => us.wsTime ? us.wsTime() : us.wsApiRequest('time', {})), sleep(10000).then(() => ({ ok: false, e: 'timeout' }))]); show('domain us websocket api', us.getWsApiUrl(), r.ok ? r.v : r.e); }
+process.exit(0);
